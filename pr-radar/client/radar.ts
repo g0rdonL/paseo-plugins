@@ -320,6 +320,23 @@ export function agentActionFor(row: RadarRow): RadarAgentAction {
   return null;
 }
 
+/**
+ * Why a needs-you row cannot start an agent, for rows the user sees with no action.
+ * Returns null when the row has an action, is not needs-you, or already points at an agent
+ * that needs attention (the "Open agent" button explains that case).
+ */
+export function agentActionHint(row: RadarRow): string | null {
+  if (row.bucket !== "needs-you" || agentActionFor(row)) return null;
+  const agentNeedsAttention = row.agents.some(
+    (agent) =>
+      agent.pendingPermissions > 0 ||
+      agent.status === "error" ||
+      (agent.requiresAttention && agent.attentionReason !== "finished"),
+  );
+  if (agentNeedsAttention) return null;
+  return `No local project for ${row.repository} on this host, so an agent cannot be started.`;
+}
+
 export function buildAgentPrompt(row: RadarRow): string {
   if (row.reviewRequestedFromMe) {
     return `Review ${row.url}. CI is complete and GitHub is requesting your review. Inspect the changes, follow the repository review workflow, submit the review when justified, and report the result.`;
@@ -686,6 +703,23 @@ type AgentProfileLike = {
   // Paseo 0.16 profiles store provider options here.
   options?: Record<string, unknown>;
 };
+
+/**
+ * Default profile for a start action: the remembered pick when it is still configured, then the
+ * profile named "Model router", then the first configured profile. Null when none are configured.
+ */
+export function defaultAgentProfile<Profile extends { name: string }>(
+  profiles: readonly Profile[],
+  remembered: string | null,
+): Profile | null {
+  if (profiles.length === 0) return null;
+  const byName = new Map(profiles.map((profile) => [profile.name.toLowerCase(), profile]));
+  if (remembered) {
+    const hit = byName.get(remembered.toLowerCase());
+    if (hit) return hit;
+  }
+  return byName.get("model router") ?? profiles[0];
+}
 
 // Each field goes out as the profile holds it. The 0.16 SDK merges them on send (an explicit
 // `options` key wins); an older host's client does no merging, so folding them here would move a

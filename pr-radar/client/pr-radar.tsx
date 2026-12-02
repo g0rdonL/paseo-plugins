@@ -1,6 +1,12 @@
-import { openExternalUrl, type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import {
+  openExternalUrl,
+  type PluginSurfaceProps,
+  useRpc,
+  useSettings,
+} from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/react-native";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
@@ -12,12 +18,15 @@ import {
   View,
 } from "react-native";
 import { acknowledgeViewerScope } from "../shared/viewer-scope";
+import { profileMemory } from "./profile-memory";
 import {
   agentActionFor,
+  agentActionHint,
   BUCKET_TITLES,
   BUCKETS,
   buildAgentPrompt,
   checkSummary,
+  defaultAgentProfile,
   formatAge,
   hasActiveAgent,
   matchesRow,
@@ -106,6 +115,10 @@ export function PrRadar({
   const [now, setNow] = useState(() => Date.now());
   const [openError, setOpenError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  // The row the profile picker modal is open for; null keeps the modal closed.
+  const [pickerRow, setPickerRow] = useState<RadarRow | null>(null);
+  const memory = useSettings(profileMemory);
+  const rememberedProfiles = memory.status === "ready" ? memory.values : {};
   // A fresh object per copy re-arms the reset timer; the effect cleanup cancels it on re-copy and unmount.
   const [copied, setCopied] = useState<{ id: string } | null>(null);
   useEffect(() => {
@@ -147,7 +160,7 @@ export function PrRadar({
     },
   });
   const agentMutation = useMutation({
-    mutationFn: async (row: RadarRow) => {
+    mutationFn: async ({ row, profileName }: { row: RadarRow; profileName: string | null }) => {
       const action = agentActionFor(row);
       if (!action) throw new Error("No agent action is available for this pull request.");
       const prompt = buildAgentPrompt(row);
@@ -158,9 +171,7 @@ export function PrRadar({
 
       const { config } = await paseo.config.get();
       const profiles = config.agentProfiles ?? [];
-      const profile =
-        profiles.find((candidate) => candidate.name.toLowerCase() === "model router") ??
-        profiles[0];
+      const profile = defaultAgentProfile(profiles, profileName);
       if (!profile) {
         throw new Error("Configure an agent profile in Paseo before starting an agent.");
       }
@@ -191,6 +202,12 @@ export function PrRadar({
         const target = { agentId: created.id, serverId: host.id };
         navigation.openAgent(target);
       }
+      if (memory.status === "ready") {
+        void memory.save(
+          { ...memory.values, [row.repository.toLowerCase()]: profile.name },
+          memory.revision,
+        );
+      }
       return `Started ${profile.name} for ${row.repository}#${row.number ?? "PR"}.`;
     },
     onMutate: () => {
@@ -206,6 +223,13 @@ export function PrRadar({
       );
     },
     onSettled: () => queryClient.invalidateQueries({ queryKey }),
+  });
+  const profilesQuery = useQuery({
+    queryKey: ["pr-radar-agent-profiles", host.id],
+    queryFn: async () => (await paseo.config.get()).config.agentProfiles ?? [],
+    // Profiles load lazily: only the picker needs them outside the start action itself.
+    enabled: pickerRow !== null,
+    staleTime: 60_000,
   });
   const counts = useMemo(() => {
     const result: Record<RadarBucket, number> = {
@@ -461,6 +485,7 @@ export function PrRadar({
         borderColor: theme.colors.accent,
         backgroundColor: theme.colors.accent,
       },
+      actionPicker: { paddingHorizontal: 7 },
       actionAgentText: { color: theme.colors.accentForeground },
       actionDisabled: { opacity: 0.55 },
       actionText: { color: theme.colors.foreground, fontSize: 12, fontWeight: "600" as const },
@@ -482,6 +507,20 @@ export function PrRadar({
       error: { color: theme.colors.statusDanger, fontSize: 13, lineHeight: 18 },
       notice: { color: theme.colors.statusSuccess, fontSize: 13, lineHeight: 18 },
       spinner: { marginVertical: 52 },
+      profileRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 10,
+        paddingVertical: 8,
+        paddingHorizontal: 4,
+        borderRadius: 8,
+      },
+      profileBody: { flex: 1, gap: 1 },
+      profileName: {
+        color: theme.colors.foreground,
+        fontSize: 14,
+        fontWeight: "600" as const,
+      },
     };
   }, [layout.compact, theme]);
 
@@ -514,7 +553,9 @@ export function PrRadar({
       item.headRefName && item.baseRefName ? ` · ${item.headRefName} → ${item.baseRefName}` : "";
     const primaryAgent = item.agents[0];
     const agentAction = agentActionFor(item);
-    const actionPending = agentMutation.isPending && agentMutation.variables?.id === item.id;
+    const actionHint = agentActionHint(item);
+    const rememberedProfile = rememberedProfiles[item.repository.toLowerCase()] ?? null;
+    const actionPending = agentMutation.isPending && agentMutation.variables?.row.id === item.id;
     const ownershipLabel = item.reviewRequestedFromMe
       ? "REVIEW"
       : item.ownership === "mine"
@@ -530,7 +571,12 @@ export function PrRadar({
             accessibilityLabel={`${agentAction.kind === "ask" ? "Ask an agent to handle" : "Start an agent for"} ${item.repository} ${item.number ?? ""}`}
             accessibilityState={{ busy: actionPending, disabled: agentMutation.isPending }}
             disabled={agentMutation.isPending}
-            onPress={() => agentMutation.mutate(item)}
+            onPress={() =>
+              agentMutation.mutate({
+                row: item,
+                profileName: agentAction.kind === "ask" ? null : rememberedProfile,
+              })
+            }
             style={({ pressed }) => [
               styles.action,
               styles.actionAgent,
@@ -547,6 +593,24 @@ export function PrRadar({
                   ? "Ask agent"
                   : "Start agent"}
             </Text>
+          </Pressable>
+        ) : null}
+        {agentAction && agentAction.kind !== "ask" ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Choose the agent profile for ${item.repository}`}
+            accessibilityState={{ disabled: agentMutation.isPending }}
+            disabled={agentMutation.isPending}
+            onPress={() => setPickerRow(item)}
+            style={({ pressed }) => [
+              styles.action,
+              styles.actionAgent,
+              styles.actionPicker,
+              pressed && styles.refreshPressed,
+              agentMutation.isPending && styles.actionDisabled,
+            ]}
+          >
+            <Icon name="ChevronDown" size={14} color={theme.colors.accentForeground} />
           </Pressable>
         ) : null}
         {navigation && primaryAgent ? (
@@ -622,6 +686,11 @@ export function PrRadar({
             {age ? ` · activity ${age} ago` : ""}
             {item.comments > 0 ? ` · ${item.comments} comments` : ""}
           </Text>
+          {actionHint ? (
+            <Text style={styles.metadata} numberOfLines={2}>
+              {actionHint}
+            </Text>
+          ) : null}
           {item.changes.length > 0 ? (
             <Text style={styles.notice} numberOfLines={2}>
               Updated · {item.changes.join(" · ")}
@@ -832,6 +901,14 @@ export function PrRadar({
     </View>
   );
 
+  const pickerProfiles = profilesQuery.data ?? [];
+  const pickerDefault = pickerRow
+    ? defaultAgentProfile(
+        pickerProfiles,
+        rememberedProfiles[pickerRow.repository.toLowerCase()] ?? null,
+      )
+    : null;
+
   return (
     <View
       style={styles.screen}
@@ -865,6 +942,45 @@ export function PrRadar({
           </Text>
         </View>
       ) : null}
+      <Modal
+        title={`Choose the agent profile for ${pickerRow?.repository ?? ""}`}
+        open={pickerRow !== null}
+        onOpenChange={(open) => {
+          if (!open) setPickerRow(null);
+        }}
+      >
+        <Modal.Content>
+          {profilesQuery.isPending ? <ActivityIndicator color={theme.colors.accent} /> : null}
+          {!profilesQuery.isPending && pickerProfiles.length === 0 ? (
+            <Text style={styles.metadata}>No agent profiles are configured on this host.</Text>
+          ) : null}
+          {pickerProfiles.map((profile) => {
+            const isDefault = pickerDefault?.name === profile.name;
+            return (
+              <Pressable
+                key={profile.id}
+                accessibilityRole="button"
+                accessibilityLabel={`Start with profile ${profile.name}`}
+                onPress={() => {
+                  const row = pickerRow;
+                  setPickerRow(null);
+                  if (row) agentMutation.mutate({ row, profileName: profile.name });
+                }}
+                style={({ pressed }) => [styles.profileRow, pressed && styles.refreshPressed]}
+              >
+                <View style={styles.profileBody}>
+                  <Text style={styles.profileName}>{profile.name}</Text>
+                  <Text style={styles.metadata}>
+                    {profile.provider}
+                    {profile.model ? ` · ${profile.model}` : ""}
+                  </Text>
+                </View>
+                {isDefault ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+              </Pressable>
+            );
+          })}
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

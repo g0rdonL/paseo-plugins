@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { profileAgentConfig } from "../client/radar";
+import { defaultAgentProfile, profileAgentConfig } from "../client/radar";
 
 describe("profileAgentConfig", () => {
   test("carries the provider options a Paseo 0.16 profile stores as options", () => {
@@ -62,5 +62,38 @@ describe("profileAgentConfig", () => {
     expect(profileAgentConfig({ provider: "claude", options: {}, featureValues: {} })).toEqual({
       provider: "claude",
     });
+  });
+});
+
+describe("defaultAgentProfile", () => {
+  const profiles = [
+    { name: "Fast Claude", provider: "claude" },
+    { name: "Model router", provider: "codex", model: "gpt-5" },
+    { name: "Slow Reviewer", provider: "claude" },
+  ];
+
+  test("prefers the remembered pick when it is still configured", () => {
+    expect(defaultAgentProfile(profiles, "Slow Reviewer")?.name).toBe("Slow Reviewer");
+  });
+
+  test("matches the remembered pick case-insensitively", () => {
+    expect(defaultAgentProfile(profiles, "slow reviewer")?.name).toBe("Slow Reviewer");
+  });
+
+  test("falls back to the profile named Model router when nothing is remembered", () => {
+    expect(defaultAgentProfile(profiles, null)?.name).toBe("Model router");
+  });
+
+  test("falls back to Model router when the remembered profile is gone", () => {
+    expect(defaultAgentProfile(profiles, "Deleted profile")?.name).toBe("Model router");
+  });
+
+  test("falls back to the first profile when there is no Model router", () => {
+    const withoutRouter = profiles.filter((profile) => profile.name !== "Model router");
+    expect(defaultAgentProfile(withoutRouter, null)?.name).toBe("Fast Claude");
+  });
+
+  test("returns null when no profiles are configured", () => {
+    expect(defaultAgentProfile([], null)).toBeNull();
   });
 });
