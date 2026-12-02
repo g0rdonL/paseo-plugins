@@ -1,4 +1,5 @@
 import type { PaseoProviderSnapshotResult, PaseoProviderSnapshotUpdate } from "@getpaseo/client";
+import type { RememberedPick } from "../shared/profile-memory";
 
 export interface LaunchProfile {
   name: string;
@@ -25,13 +26,37 @@ type ProviderEntries = PaseoProviderSnapshotResult["entries"];
 export const NO_LAUNCH_TARGET =
   "No agent profile is configured and no Paseo provider is ready. Add an agent profile or enable a provider in Paseo.";
 
-/** The "Model Router" profile, else the first profile. */
-export function pickProfile<T extends LaunchProfile>(profiles: readonly T[]): T | null {
+/** The remembered profile when it is still configured, else "Model Router", else the first. */
+export function pickProfile<T extends LaunchProfile>(
+  profiles: readonly T[],
+  remembered: string | null = null,
+): T | null {
+  const byName = (name: string) =>
+    profiles.find((candidate) => candidate.name.toLowerCase() === name.toLowerCase());
   return (
-    profiles.find((candidate) => candidate.name.toLowerCase() === "model router") ??
-    profiles[0] ??
-    null
+    (remembered ? byName(remembered) : undefined) ?? byName("model router") ?? profiles[0] ?? null
   );
+}
+
+/** A bare model pick carries no mode or thinking options; the provider defaults apply. */
+export function launchFromModel(provider: string, model: string): AgentLaunch {
+  return { label: `${provider}/${model}`, config: { provider: `${provider}/${model}` } };
+}
+
+/**
+ * The launch for a pick: a remembered model, else a remembered or default profile. Null means no
+ * profile exists, so the caller falls back to the default provider and remembers nothing.
+ */
+export function launchFromPick(
+  profiles: readonly LaunchProfile[],
+  pick: RememberedPick | null,
+): { launch: AgentLaunch; remember: RememberedPick } | null {
+  if (pick?.kind === "model")
+    return { launch: launchFromModel(pick.provider, pick.model), remember: pick };
+  const profile = pickProfile(profiles, pick?.name ?? null);
+  return profile
+    ? { launch: launchFromProfile(profile), remember: { kind: "profile", name: profile.name } }
+    : null;
 }
 
 export function launchFromProfile(profile: LaunchProfile): AgentLaunch {

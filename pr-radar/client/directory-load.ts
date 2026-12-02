@@ -1,4 +1,9 @@
-import type { AgentEntry, PaseoApi, PaseoWorkspace } from "./radar";
+import {
+  type AgentEntry,
+  type PaseoApi,
+  type PaseoWorkspace,
+  projectRepositoryRoots,
+} from "./radar";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 10;
@@ -36,4 +41,13 @@ export async function loadWorkspaces(paseo: PaseoApi) {
     if (!truncated || !cursor) break;
   }
   return { entries, truncated };
+}
+
+// Project roots only add start targets, so a host that cannot list projects loses nothing else.
+export async function loadProjectRoots(paseo: PaseoApi): Promise<Record<string, string>> {
+  try {
+    return projectRepositoryRoots((await paseo.projects.list()).projects);
+  } catch {
+    return {};
+  }
 }

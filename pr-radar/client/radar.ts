@@ -308,6 +308,23 @@ export function agentActionFor(row: RadarRow): RadarAgentAction {
   return null;
 }
 
+/**
+ * Why a needs-you row cannot start an agent, for rows the user sees with no action.
+ * Returns null when the row has an action, is not needs-you, or already points at an agent
+ * that needs attention (the "Open agent" button explains that case).
+ */
+export function agentActionHint(row: RadarRow): string | null {
+  if (row.bucket !== "needs-you" || agentActionFor(row)) return null;
+  const agentNeedsAttention = row.agents.some(
+    (agent) =>
+      agent.pendingPermissions > 0 ||
+      agent.status === "error" ||
+      (agent.requiresAttention && agent.attentionReason !== "finished"),
+  );
+  if (agentNeedsAttention) return null;
+  return `Add a local clone of ${row.repository} as a Paseo project to start an agent here.`;
+}
+
 export function buildAgentPrompt(row: RadarRow): string {
   if (row.reviewRequestedFromMe) {
     return `Review ${row.url}. CI is complete and GitHub is requesting your review. Inspect the changes, follow the repository review workflow, submit the review when justified, and report the result.`;
@@ -321,6 +338,22 @@ export async function openPullRequestUrl(url: string, open: UrlOpener): Promise<
   const parsed = HttpsUrlSchema.safeParse(url);
   if (!parsed.success) throw new Error("Only HTTPS pull request URLs are supported.");
   await open(parsed.data);
+}
+
+/**
+ * Local roots of registered projects keyed by GitHub repository, so a PR can start an agent even
+ * when no workspace is open on it. Paseo 0.16 keys a project by its remote
+ * (`remote:github.com/owner/repo`); subdirectory projects and older hosts without a key are skipped.
+ */
+export function projectRepositoryRoots(
+  projects: readonly { projectKey?: string; projectRootPath: string }[],
+): Record<string, string> {
+  const roots: Record<string, string> = {};
+  for (const project of projects) {
+    const match = project.projectKey?.match(/^remote:github\.com\/([^/#]+\/[^/#]+)$/i);
+    if (match) roots[match[1].toLowerCase()] ??= project.projectRootPath;
+  }
+  return roots;
 }
 
 export function buildRadarSnapshot(
@@ -672,4 +705,70 @@ export function checkSummary(row: RadarRow): string {
   if (failed > 0) return `${failed} of ${row.checks.length} checks failing`;
   if (passed < row.checks.length) return `${passed} of ${row.checks.length} checks passed`;
   return passed === 1 ? "1 check passed" : `${passed} checks passed`;
+}
+
+function matchesQuery(query: string, values: readonly (string | null | undefined)[]): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return values.some((value) => value?.toLowerCase().includes(needle));
+}
+
+export function filterPickerProfiles<
+  Profile extends { name: string; provider: string; model?: string },
+>(profiles: readonly Profile[], query: string): Profile[] {
+  return profiles.filter((profile) =>
+    matchesQuery(query, [profile.name, profile.provider, profile.model]),
+  );
+}
+
+export interface ProviderModel {
+  id: string;
+  label: string;
+}
+
+export interface ProviderModelGroup {
+  provider: string;
+  models: ProviderModel[];
+}
+
+/** Groups with at least one matching model; a provider id match keeps the whole group. */
+export function filterProviderGroups(
+  groups: readonly ProviderModelGroup[],
+  query: string,
+): ProviderModelGroup[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...groups];
+  const filtered: ProviderModelGroup[] = [];
+  for (const group of groups) {
+    if (group.provider.toLowerCase().includes(needle)) {
+      filtered.push(group);
+      continue;
+    }
+    const models = group.models.filter((model) => matchesQuery(needle, [model.id, model.label]));
+    if (models.length > 0) filtered.push({ provider: group.provider, models });
+  }
+  return filtered;
+}
+
+type ProvidersApi = Pick<PaseoApi["providers"], "listAvailable" | "listModels">;
+
+/** Providers the host reports as available, in its order. */
+export async function listAvailableProviders(providers: ProvidersApi): Promise<string[]> {
+  const available = await providers.listAvailable();
+  return available.providers.filter((entry) => entry.available).map((entry) => entry.provider);
+}
+
+/**
+ * One provider's selectable models. Each provider loads on its own so a slow one (OpenCode can
+ * take minutes to refresh) never holds back the others.
+ */
+export async function loadProviderModels(
+  providers: ProvidersApi,
+  provider: string,
+): Promise<ProviderModel[]> {
+  const result = await providers.listModels(provider);
+  if (result.error) throw new Error(result.error);
+  return (result.models ?? [])
+    .filter((model) => model.isSelectable !== false)
+    .map((model) => ({ id: model.id, label: model.label }));
 }
