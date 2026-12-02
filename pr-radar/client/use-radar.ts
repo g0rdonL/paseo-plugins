@@ -2,7 +2,7 @@ import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { viewerScope } from "../shared/viewer-scope";
-import { loadAgents, loadWorkspaces } from "./directory-load";
+import { loadAgents, loadProjectRoots, loadWorkspaces } from "./directory-load";
 import { observeDirectoryInvalidation } from "./directory-observation";
 import { applyViewerScope, buildRadarSnapshot, mergeInboxRows } from "./radar";
 import { radarWarnings, VIEWER_URL_LIMIT } from "./screen-state";
@@ -17,9 +17,16 @@ export function useRadar(hostId: string, windowDays = 30, live = true) {
   const directory = useQuery({
     queryKey,
     queryFn: async () => {
-      const [workspaces, agents] = await Promise.all([loadWorkspaces(paseo), loadAgents(paseo)]);
+      const [workspaces, agents, projectRoots] = await Promise.all([
+        loadWorkspaces(paseo),
+        loadAgents(paseo),
+        loadProjectRoots(paseo),
+      ]);
+      const snapshot = buildRadarSnapshot(workspaces.entries, agents.entries);
       return {
-        ...buildRadarSnapshot(workspaces.entries, agents.entries),
+        ...snapshot,
+        // A root from an open workspace wins over the project registry.
+        repositoryRoots: { ...projectRoots, ...snapshot.repositoryRoots },
         truncated: workspaces.truncated || agents.truncated,
       };
     },

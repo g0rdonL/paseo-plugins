@@ -1,5 +1,6 @@
 import type { usePaseo } from "@getpaseo/plugin/client";
 import { z } from "zod";
+import type { RememberedPick } from "../shared/profile-memory";
 import { type GitHubInboxItem, HttpsUrlSchema } from "../shared/viewer-scope";
 
 export type PaseoApi = ReturnType<typeof usePaseo>;
@@ -320,6 +321,23 @@ export function agentActionFor(row: RadarRow): RadarAgentAction {
   return null;
 }
 
+/**
+ * Why a needs-you row cannot start an agent, for rows the user sees with no action.
+ * Returns null when the row has an action, is not needs-you, or already points at an agent
+ * that needs attention (the "Open agent" button explains that case).
+ */
+export function agentActionHint(row: RadarRow): string | null {
+  if (row.bucket !== "needs-you" || agentActionFor(row)) return null;
+  const agentNeedsAttention = row.agents.some(
+    (agent) =>
+      agent.pendingPermissions > 0 ||
+      agent.status === "error" ||
+      (agent.requiresAttention && agent.attentionReason !== "finished"),
+  );
+  if (agentNeedsAttention) return null;
+  return `Add a local clone of ${row.repository} as a Paseo project to start an agent here.`;
+}
+
 export function buildAgentPrompt(row: RadarRow): string {
   if (row.reviewRequestedFromMe) {
     return `Review ${row.url}. CI is complete and GitHub is requesting your review. Inspect the changes, follow the repository review workflow, submit the review when justified, and report the result.`;
@@ -333,6 +351,22 @@ export async function openPullRequestUrl(url: string, open: UrlOpener): Promise<
   const parsed = HttpsUrlSchema.safeParse(url);
   if (!parsed.success) throw new Error("Only HTTPS pull request URLs are supported.");
   await open(parsed.data);
+}
+
+/**
+ * Local roots of registered projects keyed by GitHub repository, so a PR can start an agent even
+ * when no workspace is open on it. Paseo 0.16 keys a project by its remote
+ * (`remote:github.com/owner/repo`); subdirectory projects and older hosts without a key are skipped.
+ */
+export function projectRepositoryRoots(
+  projects: readonly { projectKey?: string; projectRootPath: string }[],
+): Record<string, string> {
+  const roots: Record<string, string> = {};
+  for (const project of projects) {
+    const match = project.projectKey?.match(/^remote:github\.com\/([^/#]+\/[^/#]+)$/i);
+    if (match) roots[match[1].toLowerCase()] ??= project.projectRootPath;
+  }
+  return roots;
 }
 
 export function buildRadarSnapshot(
@@ -687,6 +721,23 @@ type AgentProfileLike = {
   options?: Record<string, unknown>;
 };
 
+/**
+ * Default profile for a start action: the remembered pick when it is still configured, then the
+ * profile named "Model router", then the first configured profile. Null when none are configured.
+ */
+export function defaultAgentProfile<Profile extends { name: string }>(
+  profiles: readonly Profile[],
+  remembered: string | null,
+): Profile | null {
+  if (profiles.length === 0) return null;
+  const byName = new Map(profiles.map((profile) => [profile.name.toLowerCase(), profile]));
+  if (remembered) {
+    const hit = byName.get(remembered.toLowerCase());
+    if (hit) return hit;
+  }
+  return byName.get("model router") ?? profiles[0];
+}
+
 // Each field goes out as the profile holds it. The 0.16 SDK merges them on send (an explicit
 // `options` key wins); an older host's client does no merging, so folding them here would move a
 // pre-0.16 profile's values to a field its daemon does not read for features.
@@ -702,4 +753,107 @@ export function profileAgentConfig(profile: AgentProfileLike) {
       ? { featureValues: profile.featureValues }
       : {}),
   };
+}
+
+// A bare model pick carries no mode or thinking options; the provider defaults apply.
+export function modelAgentConfig(provider: string, model: string) {
+  return { provider: `${provider}/${model}` };
+}
+
+export type AgentStart =
+  | { kind: "profile"; profile: { name: string } }
+  | { kind: "model"; provider: string; model: string };
+
+/**
+ * What the main start action runs: a remembered model always wins, a remembered or default profile
+ * otherwise. Null when no model is remembered and no profile is configured.
+ */
+export function resolveAgentStart<Profile extends { name: string }>(
+  profiles: readonly Profile[],
+  remembered: RememberedPick | null,
+):
+  | { kind: "profile"; profile: Profile }
+  | { kind: "model"; provider: string; model: string }
+  | null {
+  if (remembered?.kind === "model") {
+    return { kind: "model", provider: remembered.provider, model: remembered.model };
+  }
+  const profile = defaultAgentProfile(profiles, remembered?.name ?? null);
+  return profile ? { kind: "profile", profile } : null;
+}
+
+/** What the success notice names: the profile name, or provider/model for a bare model pick. */
+export function agentStartLabel(start: AgentStart): string {
+  return start.kind === "model" ? `${start.provider}/${start.model}` : start.profile.name;
+}
+
+function matchesQuery(query: string, values: readonly (string | null | undefined)[]): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return values.some((value) => value?.toLowerCase().includes(needle));
+}
+
+export function filterPickerProfiles<
+  Profile extends { name: string; provider: string; model?: string },
+>(profiles: readonly Profile[], query: string): Profile[] {
+  return profiles.filter((profile) =>
+    matchesQuery(query, [profile.name, profile.provider, profile.model]),
+  );
+}
+
+export interface ProviderModel {
+  id: string;
+  label: string;
+}
+
+export interface ProviderModelGroup {
+  provider: string;
+  models: ProviderModel[];
+}
+
+/** Groups with at least one matching model; a provider id match keeps the whole group. */
+export function filterProviderGroups(
+  groups: readonly ProviderModelGroup[],
+  query: string,
+): ProviderModelGroup[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...groups];
+  const filtered: ProviderModelGroup[] = [];
+  for (const group of groups) {
+    if (group.provider.toLowerCase().includes(needle)) {
+      filtered.push(group);
+      continue;
+    }
+    const models = group.models.filter((model) => matchesQuery(needle, [model.id, model.label]));
+    if (models.length > 0) filtered.push({ provider: group.provider, models });
+  }
+  return filtered;
+}
+
+type ProvidersApi = Pick<PaseoApi["providers"], "listAvailable" | "listModels">;
+
+/**
+ * Every selectable model of every available provider, grouped by provider. A provider that cannot
+ * list its models is skipped rather than failing the whole picker.
+ */
+export async function loadProviderModelGroups(
+  providers: ProvidersApi,
+): Promise<ProviderModelGroup[]> {
+  const available = await providers.listAvailable();
+  const ids = available.providers.filter((entry) => entry.available).map((entry) => entry.provider);
+  const settled = await Promise.all(
+    ids.map(async (provider): Promise<ProviderModelGroup | null> => {
+      try {
+        const result = await providers.listModels(provider);
+        if (result.error) return null;
+        const models = (result.models ?? [])
+          .filter((model) => model.isSelectable !== false)
+          .map((model) => ({ id: model.id, label: model.label }));
+        return models.length > 0 ? { provider, models } : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return settled.filter((group) => group !== null);
 }
