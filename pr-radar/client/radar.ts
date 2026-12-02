@@ -1,5 +1,6 @@
 import type { usePaseo } from "@getpaseo/plugin/client";
 import { z } from "zod";
+import type { RememberedPick } from "../shared/profile-memory";
 import { type GitHubInboxItem, HttpsUrlSchema } from "../shared/viewer-scope";
 
 export type PaseoApi = ReturnType<typeof usePaseo>;
@@ -752,4 +753,107 @@ export function profileAgentConfig(profile: AgentProfileLike) {
       ? { featureValues: profile.featureValues }
       : {}),
   };
+}
+
+// A bare model pick carries no mode or thinking options; the provider defaults apply.
+export function modelAgentConfig(provider: string, model: string) {
+  return { provider: `${provider}/${model}` };
+}
+
+export type AgentStart =
+  | { kind: "profile"; profile: { name: string } }
+  | { kind: "model"; provider: string; model: string };
+
+/**
+ * What the main start action runs: a remembered model always wins, a remembered or default profile
+ * otherwise. Null when no model is remembered and no profile is configured.
+ */
+export function resolveAgentStart<Profile extends { name: string }>(
+  profiles: readonly Profile[],
+  remembered: RememberedPick | null,
+):
+  | { kind: "profile"; profile: Profile }
+  | { kind: "model"; provider: string; model: string }
+  | null {
+  if (remembered?.kind === "model") {
+    return { kind: "model", provider: remembered.provider, model: remembered.model };
+  }
+  const profile = defaultAgentProfile(profiles, remembered?.name ?? null);
+  return profile ? { kind: "profile", profile } : null;
+}
+
+/** What the success notice names: the profile name, or provider/model for a bare model pick. */
+export function agentStartLabel(start: AgentStart): string {
+  return start.kind === "model" ? `${start.provider}/${start.model}` : start.profile.name;
+}
+
+function matchesQuery(query: string, values: readonly (string | null | undefined)[]): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return values.some((value) => value?.toLowerCase().includes(needle));
+}
+
+export function filterPickerProfiles<
+  Profile extends { name: string; provider: string; model?: string },
+>(profiles: readonly Profile[], query: string): Profile[] {
+  return profiles.filter((profile) =>
+    matchesQuery(query, [profile.name, profile.provider, profile.model]),
+  );
+}
+
+export interface ProviderModel {
+  id: string;
+  label: string;
+}
+
+export interface ProviderModelGroup {
+  provider: string;
+  models: ProviderModel[];
+}
+
+/** Groups with at least one matching model; a provider id match keeps the whole group. */
+export function filterProviderGroups(
+  groups: readonly ProviderModelGroup[],
+  query: string,
+): ProviderModelGroup[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...groups];
+  const filtered: ProviderModelGroup[] = [];
+  for (const group of groups) {
+    if (group.provider.toLowerCase().includes(needle)) {
+      filtered.push(group);
+      continue;
+    }
+    const models = group.models.filter((model) => matchesQuery(needle, [model.id, model.label]));
+    if (models.length > 0) filtered.push({ provider: group.provider, models });
+  }
+  return filtered;
+}
+
+type ProvidersApi = Pick<PaseoApi["providers"], "listAvailable" | "listModels">;
+
+/**
+ * Every selectable model of every available provider, grouped by provider. A provider that cannot
+ * list its models is skipped rather than failing the whole picker.
+ */
+export async function loadProviderModelGroups(
+  providers: ProvidersApi,
+): Promise<ProviderModelGroup[]> {
+  const available = await providers.listAvailable();
+  const ids = available.providers.filter((entry) => entry.available).map((entry) => entry.provider);
+  const settled = await Promise.all(
+    ids.map(async (provider): Promise<ProviderModelGroup | null> => {
+      try {
+        const result = await providers.listModels(provider);
+        if (result.error) return null;
+        const models = (result.models ?? [])
+          .filter((model) => model.isSelectable !== false)
+          .map((model) => ({ id: model.id, label: model.label }));
+        return models.length > 0 ? { provider, models } : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return settled.filter((group) => group !== null);
 }

@@ -5,7 +5,7 @@ import {
   useSettings,
 } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/react-native";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, FlatList as SheetFlatList } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -17,23 +17,31 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { profileMemory } from "../shared/profile-memory";
+import { profileMemory, type RememberedPick } from "../shared/profile-memory";
 import { acknowledgeViewerScope } from "../shared/viewer-scope";
 import {
   agentActionFor,
   agentActionHint,
+  agentStartLabel,
   BUCKET_TITLES,
   BUCKETS,
   buildAgentPrompt,
   checkSummary,
   defaultAgentProfile,
+  filterPickerProfiles,
+  filterProviderGroups,
   formatAge,
   hasActiveAgent,
+  loadProviderModelGroups,
   matchesRow,
+  modelAgentConfig,
   openPullRequestUrl,
+  type ProviderModel,
+  type ProviderModelGroup,
   profileAgentConfig,
   type RadarBucket,
   type RadarRow,
+  resolveAgentStart,
   type SortKey,
   sortRows,
 } from "./radar";
@@ -82,6 +90,15 @@ function agentState(row: RadarRow): string {
 // Below this width (px) the radar uses its compact card layout: actions under the text.
 const NARROW_PANE_WIDTH = 640;
 
+type PickerProfile = { id: string; name: string; provider: string; model?: string };
+
+type PickerItem =
+  | { kind: "profile"; id: string; profile: PickerProfile }
+  | { kind: "provider"; id: string; group: ProviderModelGroup; expanded: boolean }
+  | { kind: "model"; id: string; provider: string; model: ProviderModel }
+  | { kind: "section"; id: string; title: string }
+  | { kind: "status"; id: string; message: string };
+
 export function PrRadar({
   theme,
   layout: hostLayout,
@@ -115,10 +132,17 @@ export function PrRadar({
   const [now, setNow] = useState(() => Date.now());
   const [openError, setOpenError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  // The row the profile picker modal is open for; null keeps the modal closed.
+  // The row the profile/model picker modal is open for; null keeps the modal closed.
   const [pickerRow, setPickerRow] = useState<RadarRow | null>(null);
+  const [pickerSearch, setPickerSearch] = useState("");
+  const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(new Set());
+  const openPicker = (row: RadarRow) => {
+    setPickerSearch("");
+    setExpandedProviders(new Set());
+    setPickerRow(row);
+  };
   const memory = useSettings(profileMemory);
-  const rememberedProfiles = memory.status === "ready" ? memory.values : {};
+  const rememberedPicks = memory.status === "ready" ? memory.values : {};
   // A fresh object per copy re-arms the reset timer; the effect cleanup cancels it on re-copy and unmount.
   const [copied, setCopied] = useState<{ id: string } | null>(null);
   useEffect(() => {
@@ -160,7 +184,7 @@ export function PrRadar({
     },
   });
   const agentMutation = useMutation({
-    mutationFn: async ({ row, profileName }: { row: RadarRow; profileName: string | null }) => {
+    mutationFn: async ({ row, pick }: { row: RadarRow; pick: RememberedPick | null }) => {
       const action = agentActionFor(row);
       if (!action) throw new Error("No agent action is available for this pull request.");
       const prompt = buildAgentPrompt(row);
@@ -171,12 +195,15 @@ export function PrRadar({
 
       const { config } = await paseo.config.get();
       const profiles = config.agentProfiles ?? [];
-      const profile = defaultAgentProfile(profiles, profileName);
-      if (!profile) {
+      const start = resolveAgentStart(profiles, pick);
+      if (!start) {
         throw new Error("Configure an agent profile in Paseo before starting an agent.");
       }
       const agentOptions = {
-        config: profileAgentConfig(profile),
+        config:
+          start.kind === "model"
+            ? modelAgentConfig(start.provider, start.model)
+            : profileAgentConfig(start.profile),
         title: `PR Radar: ${row.repository}#${row.number ?? "PR"}`,
         prompt,
       };
@@ -203,12 +230,16 @@ export function PrRadar({
         navigation.openAgent(target);
       }
       if (memory.status === "ready") {
+        const remembered: RememberedPick =
+          start.kind === "model"
+            ? { kind: "model", provider: start.provider, model: start.model }
+            : { kind: "profile", name: start.profile.name };
         void memory.save(
-          { ...memory.values, [row.repository.toLowerCase()]: profile.name },
+          { ...memory.values, [row.repository.toLowerCase()]: remembered },
           memory.revision,
         );
       }
-      return `Started ${profile.name} for ${row.repository}#${row.number ?? "PR"}.`;
+      return `Started ${agentStartLabel(start)} for ${row.repository}#${row.number ?? "PR"}.`;
     },
     onMutate: () => {
       setOpenError(null);
@@ -228,6 +259,13 @@ export function PrRadar({
     queryKey: ["pr-radar-agent-profiles", host.id],
     queryFn: async () => (await paseo.config.get()).config.agentProfiles ?? [],
     // Profiles load lazily: only the picker needs them outside the start action itself.
+    enabled: pickerRow !== null,
+    staleTime: 60_000,
+  });
+  const modelsQuery = useQuery({
+    queryKey: ["pr-radar-provider-models", host.id],
+    queryFn: () => loadProviderModelGroups(paseo.providers),
+    // Models load lazily with the picker, same as profiles.
     enabled: pickerRow !== null,
     staleTime: 60_000,
   });
@@ -521,6 +559,21 @@ export function PrRadar({
         fontSize: 14,
         fontWeight: "600" as const,
       },
+      pickerSearch: { paddingHorizontal: 20, paddingTop: 6, paddingBottom: 10 },
+      pickerList: { paddingHorizontal: 16, paddingBottom: 24 },
+      pickerSection: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 11,
+        fontWeight: "700" as const,
+        letterSpacing: 1.2,
+        textTransform: "uppercase" as const,
+        marginTop: 14,
+        marginBottom: 6,
+        paddingHorizontal: 4,
+      },
+      pickerCount: { color: theme.colors.foregroundMuted, fontSize: 12 },
+      // Model rows indent past the provider header's chevron so the names share one rail.
+      modelIndent: { paddingLeft: 28 },
     };
   }, [layout.compact, theme]);
 
@@ -554,7 +607,7 @@ export function PrRadar({
     const primaryAgent = item.agents[0];
     const agentAction = agentActionFor(item);
     const actionHint = agentActionHint(item);
-    const rememberedProfile = rememberedProfiles[item.repository.toLowerCase()] ?? null;
+    const rememberedPick = rememberedPicks[item.repository.toLowerCase()] ?? null;
     const actionPending = agentMutation.isPending && agentMutation.variables?.row.id === item.id;
     const ownershipLabel = item.reviewRequestedFromMe
       ? "REVIEW"
@@ -574,7 +627,7 @@ export function PrRadar({
             onPress={() =>
               agentMutation.mutate({
                 row: item,
-                profileName: agentAction.kind === "ask" ? null : rememberedProfile,
+                pick: agentAction.kind === "ask" ? null : rememberedPick,
               })
             }
             style={({ pressed }) => [
@@ -598,10 +651,10 @@ export function PrRadar({
         {agentAction && agentAction.kind !== "ask" ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Choose the agent profile for ${item.repository}`}
+            accessibilityLabel={`Choose the agent profile or model for ${item.repository}`}
             accessibilityState={{ disabled: agentMutation.isPending }}
             disabled={agentMutation.isPending}
-            onPress={() => setPickerRow(item)}
+            onPress={() => openPicker(item)}
             style={({ pressed }) => [
               styles.action,
               styles.actionAgent,
@@ -902,12 +955,167 @@ export function PrRadar({
   );
 
   const pickerProfiles = profilesQuery.data ?? [];
-  const pickerDefault = pickerRow
-    ? defaultAgentProfile(
-        pickerProfiles,
-        rememberedProfiles[pickerRow.repository.toLowerCase()] ?? null,
-      )
+  const pickerRemembered = pickerRow
+    ? (rememberedPicks[pickerRow.repository.toLowerCase()] ?? null)
     : null;
+  // A remembered model is the start choice, so no profile carries the check mark then.
+  const checkedProfile =
+    pickerRemembered?.kind === "model"
+      ? null
+      : defaultAgentProfile(pickerProfiles, pickerRemembered?.name ?? null);
+  const checkedModel = pickerRemembered?.kind === "model" ? pickerRemembered : null;
+  const pickerSearching = pickerSearch.trim().length > 0;
+  const pickerItems = useMemo<PickerItem[]>(() => {
+    const items: PickerItem[] = [];
+    const profiles = filterPickerProfiles(profilesQuery.data ?? [], pickerSearch);
+    const groups = filterProviderGroups(modelsQuery.data ?? [], pickerSearch);
+    if (!profilesQuery.isPending && profiles.length === 0 && !pickerSearching) {
+      items.push({
+        kind: "status",
+        id: "profiles:empty",
+        message: "No agent profiles are configured on this host.",
+      });
+    }
+    for (const profile of profiles) {
+      items.push({ kind: "profile", id: `profile:${profile.id}`, profile });
+    }
+    items.push({ kind: "section", id: "section:models", title: "Models" });
+    if (modelsQuery.isPending) {
+      items.push({ kind: "status", id: "models:loading", message: "Loading models…" });
+    } else if (modelsQuery.isError) {
+      items.push({
+        kind: "status",
+        id: "models:error",
+        message: "Could not load the provider models.",
+      });
+    } else if (groups.length === 0) {
+      const message = pickerSearching
+        ? profiles.length > 0
+          ? "No models match this search."
+          : "No profiles or models match this search."
+        : "No providers are available on this host.";
+      items.push({ kind: "status", id: "models:empty", message });
+    } else {
+      for (const group of groups) {
+        const expanded = pickerSearching || expandedProviders.has(group.provider);
+        items.push({ kind: "provider", id: `provider:${group.provider}`, group, expanded });
+        if (expanded) {
+          for (const model of group.models) {
+            items.push({
+              kind: "model",
+              id: `model:${group.provider}/${model.id}`,
+              provider: group.provider,
+              model,
+            });
+          }
+        }
+      }
+    }
+    return items;
+  }, [
+    expandedProviders,
+    modelsQuery.data,
+    modelsQuery.isError,
+    modelsQuery.isPending,
+    pickerSearch,
+    pickerSearching,
+    profilesQuery.data,
+    profilesQuery.isPending,
+  ]);
+
+  const toggleProvider = (provider: string) => {
+    setExpandedProviders((current) => {
+      const next = new Set(current);
+      if (next.has(provider)) {
+        next.delete(provider);
+      } else {
+        next.add(provider);
+      }
+      return next;
+    });
+  };
+
+  const pickFromModal = (pick: RememberedPick) => {
+    const row = pickerRow;
+    setPickerRow(null);
+    if (row) agentMutation.mutate({ row, pick });
+  };
+
+  const renderPickerItem = ({ item }: { item: PickerItem }) => {
+    if (item.kind === "section") {
+      return <Text style={styles.pickerSection}>{item.title}</Text>;
+    }
+    if (item.kind === "status") {
+      return (
+        <Text style={[styles.metadata, { paddingHorizontal: 4, paddingVertical: 8 }]}>
+          {item.message}
+        </Text>
+      );
+    }
+    if (item.kind === "provider") {
+      return (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${item.expanded ? "Collapse" : "Expand"} the ${item.group.provider} models`}
+          accessibilityState={{ expanded: item.expanded }}
+          onPress={() => toggleProvider(item.group.provider)}
+          style={({ pressed }) => [styles.profileRow, pressed && styles.refreshPressed]}
+        >
+          <Icon
+            name={item.expanded ? "ChevronDown" : "ChevronRight"}
+            size={14}
+            color={theme.colors.foregroundMuted}
+          />
+          <View style={styles.profileBody}>
+            <Text style={styles.profileName}>{item.group.provider}</Text>
+          </View>
+          <Text style={styles.pickerCount}>{item.group.models.length} models</Text>
+        </Pressable>
+      );
+    }
+    if (item.kind === "model") {
+      const isChecked =
+        checkedModel?.provider === item.provider && checkedModel?.model === item.model.id;
+      return (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Start with ${item.provider} ${item.model.label}`}
+          onPress={() =>
+            pickFromModal({ kind: "model", provider: item.provider, model: item.model.id })
+          }
+          style={({ pressed }) => [
+            styles.profileRow,
+            styles.modelIndent,
+            pressed && styles.refreshPressed,
+          ]}
+        >
+          <View style={styles.profileBody}>
+            <Text style={styles.profileName}>{item.model.label}</Text>
+            <Text style={styles.metadata}>{item.model.id}</Text>
+          </View>
+          {isChecked ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+        </Pressable>
+      );
+    }
+    const isChecked = checkedProfile?.name === item.profile.name;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Start with profile ${item.profile.name}`}
+        onPress={() => pickFromModal({ kind: "profile", name: item.profile.name })}
+        style={({ pressed }) => [styles.profileRow, pressed && styles.refreshPressed]}
+      >
+        <View style={styles.profileBody}>
+          <Text style={styles.profileName}>{item.profile.name}</Text>
+          <Text style={styles.metadata}>
+            {item.profile.provider}
+            {item.profile.model ? ` · ${item.profile.model}` : ""}
+          </Text>
+        </View>
+        {isChecked ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+      </Pressable>
+    );
+  };
 
   return (
     <View
@@ -943,42 +1151,36 @@ export function PrRadar({
         </View>
       ) : null}
       <Modal
-        title={`Choose the agent profile for ${pickerRow?.repository ?? ""}`}
+        title={`Choose the agent profile or model for ${pickerRow?.repository ?? ""}`}
         open={pickerRow !== null}
         onOpenChange={(open) => {
           if (!open) setPickerRow(null);
         }}
       >
-        <Modal.Content>
-          {profilesQuery.isPending ? <ActivityIndicator color={theme.colors.accent} /> : null}
-          {!profilesQuery.isPending && pickerProfiles.length === 0 ? (
-            <Text style={styles.metadata}>No agent profiles are configured on this host.</Text>
+        <Modal.Content scrollable={false} contentContainerStyle={{ padding: 0, gap: 0 }}>
+          <View style={styles.pickerSearch}>
+            <TextInput
+              accessibilityLabel="Filter profiles and models"
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={setPickerSearch}
+              placeholder="Filter profiles and models"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={styles.search}
+              value={pickerSearch}
+            />
+          </View>
+          {profilesQuery.isPending ? (
+            <ActivityIndicator color={theme.colors.accent} style={styles.spinner} />
           ) : null}
-          {pickerProfiles.map((profile) => {
-            const isDefault = pickerDefault?.name === profile.name;
-            return (
-              <Pressable
-                key={profile.id}
-                accessibilityRole="button"
-                accessibilityLabel={`Start with profile ${profile.name}`}
-                onPress={() => {
-                  const row = pickerRow;
-                  setPickerRow(null);
-                  if (row) agentMutation.mutate({ row, profileName: profile.name });
-                }}
-                style={({ pressed }) => [styles.profileRow, pressed && styles.refreshPressed]}
-              >
-                <View style={styles.profileBody}>
-                  <Text style={styles.profileName}>{profile.name}</Text>
-                  <Text style={styles.metadata}>
-                    {profile.provider}
-                    {profile.model ? ` · ${profile.model}` : ""}
-                  </Text>
-                </View>
-                {isDefault ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
-              </Pressable>
-            );
-          })}
+          <SheetFlatList
+            style={{ flex: 1, minHeight: 0 }}
+            contentContainerStyle={styles.pickerList}
+            data={pickerItems}
+            keyExtractor={(item) => item.id}
+            keyboardShouldPersistTaps="handled"
+            renderItem={renderPickerItem}
+          />
         </Modal.Content>
       </Modal>
     </View>
