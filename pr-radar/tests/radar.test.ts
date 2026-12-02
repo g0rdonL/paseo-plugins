@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { loadAgents, loadWorkspaces } from "../client/directory-load";
+import { loadAgents, loadProjectRoots, loadWorkspaces } from "../client/directory-load";
 import { observeDirectoryInvalidation } from "../client/directory-observation";
 import {
   type AgentEntry,
@@ -17,6 +17,7 @@ import {
   openPullRequestUrl,
   type PaseoApi,
   type PaseoWorkspace,
+  projectRepositoryRoots,
   type RadarAgent,
   type RadarRow,
   sortRows,
@@ -391,6 +392,28 @@ const directoryEvents: ReadonlyArray<
   ["workspace snapshot", (_agents, workspaces) => workspaces.snapshot()],
   ["workspace update", (_agents, workspaces) => workspaces.update()],
 ];
+
+describe("project roots", () => {
+  test("maps GitHub-keyed projects to their root and skips the rest", () => {
+    expect(
+      projectRepositoryRoots([
+        { projectKey: "remote:github.com/owner/repo", projectRootPath: "/src/repo" },
+        { projectKey: "remote:github.com/owner/repo", projectRootPath: "/src/repo-2" },
+        { projectKey: "remote:github.com/owner/mono#subdir:pkg", projectRootPath: "/src/mono/pkg" },
+        { projectKey: "remote:gitlab.com/owner/other", projectRootPath: "/src/other" },
+        { projectKey: "/src/plain", projectRootPath: "/src/plain" },
+        { projectRootPath: "/src/old-host" },
+      ]),
+    ).toEqual({ "owner/repo": "/src/repo" });
+  });
+
+  test("a host that cannot list projects yields no roots", async () => {
+    const paseo = {
+      projects: { list: vi.fn().mockRejectedValue(new Error("unsupported")) },
+    } as unknown as PaseoApi;
+    await expect(loadProjectRoots(paseo)).resolves.toEqual({});
+  });
+});
 
 describe("directory requests", () => {
   const page = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
@@ -909,7 +932,7 @@ describe("agentActionHint", () => {
     });
     expect(agentActionFor(value)).toBeNull();
     expect(agentActionHint(value)).toBe(
-      "No local project for getpaseo/paseo on this host, so an agent cannot be started.",
+      "Add a local clone of getpaseo/paseo as a Paseo project to start an agent here.",
     );
   });
 

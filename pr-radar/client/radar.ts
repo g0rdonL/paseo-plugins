@@ -334,7 +334,7 @@ export function agentActionHint(row: RadarRow): string | null {
       (agent.requiresAttention && agent.attentionReason !== "finished"),
   );
   if (agentNeedsAttention) return null;
-  return `No local project for ${row.repository} on this host, so an agent cannot be started.`;
+  return `Add a local clone of ${row.repository} as a Paseo project to start an agent here.`;
 }
 
 export function buildAgentPrompt(row: RadarRow): string {
@@ -350,6 +350,22 @@ export async function openPullRequestUrl(url: string, open: UrlOpener): Promise<
   const parsed = HttpsUrlSchema.safeParse(url);
   if (!parsed.success) throw new Error("Only HTTPS pull request URLs are supported.");
   await open(parsed.data);
+}
+
+/**
+ * Local roots of registered projects keyed by GitHub repository, so a PR can start an agent even
+ * when no workspace is open on it. Paseo 0.16 keys a project by its remote
+ * (`remote:github.com/owner/repo`); subdirectory projects and older hosts without a key are skipped.
+ */
+export function projectRepositoryRoots(
+  projects: readonly { projectKey?: string; projectRootPath: string }[],
+): Record<string, string> {
+  const roots: Record<string, string> = {};
+  for (const project of projects) {
+    const match = project.projectKey?.match(/^remote:github\.com\/([^/#]+\/[^/#]+)$/i);
+    if (match) roots[match[1].toLowerCase()] ??= project.projectRootPath;
+  }
+  return roots;
 }
 
 export function buildRadarSnapshot(

@@ -17,8 +17,8 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { profileMemory } from "../shared/profile-memory";
 import { acknowledgeViewerScope } from "../shared/viewer-scope";
-import { profileMemory } from "./profile-memory";
 import {
   agentActionFor,
   agentActionHint,
