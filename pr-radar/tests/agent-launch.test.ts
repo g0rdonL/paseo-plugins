@@ -2,6 +2,8 @@ import type { PaseoProviderSnapshotResult, PaseoProviderSnapshotUpdate } from "@
 import { describe, expect, test } from "vitest";
 import {
   launchFromDefaultProvider,
+  launchFromModel,
+  launchFromPick,
   launchFromProfile,
   launchFromProviders,
   NO_LAUNCH_TARGET,
@@ -51,6 +53,50 @@ describe("pickProfile", () => {
     expect(pickProfile([a, b])).toBe(b);
     expect(pickProfile([a])).toBe(a);
     expect(pickProfile([])).toBeNull();
+  });
+});
+
+describe("remembered picks", () => {
+  const profiles = [
+    { name: "First", provider: "codex" },
+    { name: "Model Router", provider: "opencode", model: "router" },
+    { name: "Opus", provider: "claude", model: "opus" },
+  ];
+
+  test("pickProfile prefers a still-configured remembered profile, case-insensitively", () => {
+    expect(pickProfile(profiles, "opus")?.name).toBe("Opus");
+    expect(pickProfile(profiles, "gone")?.name).toBe("Model Router");
+    expect(pickProfile([profiles[0]], "gone")?.name).toBe("First");
+  });
+
+  test("a model pick launches provider/model with provider defaults and is remembered", () => {
+    expect(launchFromModel("claude", "claude-opus-5-5")).toEqual({
+      label: "claude/claude-opus-5-5",
+      config: { provider: "claude/claude-opus-5-5" },
+    });
+    const pick = { kind: "model" as const, provider: "claude", model: "claude-opus-5-5" };
+    expect(launchFromPick(profiles, pick)).toEqual({
+      launch: launchFromModel("claude", "claude-opus-5-5"),
+      remember: pick,
+    });
+  });
+
+  test("a model pick wins even when no profile exists", () => {
+    const pick = { kind: "model" as const, provider: "claude", model: "x" };
+    expect(launchFromPick([], pick)?.remember).toEqual(pick);
+  });
+
+  test("a profile pick, or none, resolves through the profile fallback", () => {
+    expect(launchFromPick(profiles, { kind: "profile", name: "Opus" })?.remember).toEqual({
+      kind: "profile",
+      name: "Opus",
+    });
+    expect(launchFromPick(profiles, null)?.launch.label).toBe("Model Router");
+  });
+
+  test("no profiles and no model pick leaves the default-provider fallback to the caller", () => {
+    expect(launchFromPick([], null)).toBeNull();
+    expect(launchFromPick([], { kind: "profile", name: "Opus" })).toBeNull();
   });
 });
 

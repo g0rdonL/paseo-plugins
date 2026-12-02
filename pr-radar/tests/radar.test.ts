@@ -1,9 +1,10 @@
 import { describe, expect, test, vi } from "vitest";
-import { loadAgents, loadWorkspaces } from "../client/directory-load";
+import { loadAgents, loadProjectRoots, loadWorkspaces } from "../client/directory-load";
 import { observeDirectoryInvalidation } from "../client/directory-observation";
 import {
   type AgentEntry,
   agentActionFor,
+  agentActionHint,
   applyViewerScope,
   buildAgentPrompt,
   buildRadarSnapshot,
@@ -18,6 +19,7 @@ import {
   openPullRequestUrl,
   type PaseoApi,
   type PaseoWorkspace,
+  projectRepositoryRoots,
   type RadarAgent,
   type RadarRow,
   sortRows,
@@ -342,6 +344,28 @@ const directoryEvents: ReadonlyArray<
   ["workspace snapshot", (_agents, workspaces) => workspaces.snapshot()],
   ["workspace update", (_agents, workspaces) => workspaces.update()],
 ];
+
+describe("project roots", () => {
+  test("maps GitHub-keyed projects to their root and skips the rest", () => {
+    expect(
+      projectRepositoryRoots([
+        { projectKey: "remote:github.com/owner/repo", projectRootPath: "/src/repo" },
+        { projectKey: "remote:github.com/owner/repo", projectRootPath: "/src/repo-2" },
+        { projectKey: "remote:github.com/owner/mono#subdir:pkg", projectRootPath: "/src/mono/pkg" },
+        { projectKey: "remote:gitlab.com/owner/other", projectRootPath: "/src/other" },
+        { projectKey: "/src/plain", projectRootPath: "/src/plain" },
+        { projectRootPath: "/src/old-host" },
+      ]),
+    ).toEqual({ "owner/repo": "/src/repo" });
+  });
+
+  test("a host that cannot list projects yields no roots", async () => {
+    const paseo = {
+      projects: { list: vi.fn().mockRejectedValue(new Error("unsupported")) },
+    } as unknown as PaseoApi;
+    await expect(loadProjectRoots(paseo)).resolves.toEqual({});
+  });
+});
 
 describe("directory requests", () => {
   const page = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
@@ -773,6 +797,71 @@ describe("agent actions", () => {
         }),
       ),
     ).toBeNull();
+  });
+});
+
+describe("agentActionHint", () => {
+  test("explains a needs-you row with no workspace and no local project", () => {
+    const value = row({
+      agents: [],
+      bucket: "needs-you",
+      workspaceIds: [],
+      localProjectRoot: null,
+    });
+    expect(agentActionFor(value)).toBeNull();
+    expect(agentActionHint(value)).toBe(
+      "Add a local clone of getpaseo/paseo as a Paseo project to start an agent here.",
+    );
+  });
+
+  test("is null when the row can start or ask an agent", () => {
+    expect(
+      agentActionHint(
+        row({ bucket: "needs-you", workspaceIds: ["workspace-1"], localProjectRoot: null }),
+      ),
+    ).toBeNull();
+    expect(
+      agentActionHint(
+        row({ bucket: "needs-you", agents: [], workspaceIds: [], localProjectRoot: "/work/x" }),
+      ),
+    ).toBeNull();
+    expect(agentActionHint(row({ bucket: "needs-you" }))).toBeNull();
+  });
+
+  test("is null when an agent on the row already needs attention", () => {
+    expect(
+      agentActionHint(
+        row({
+          bucket: "needs-you",
+          workspaceIds: [],
+          localProjectRoot: null,
+          agents: [
+            agent({ pendingPermissions: 1 }),
+            agent({ id: "agent-2", requiresAttention: true, attentionReason: "input" }),
+          ],
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test("is null for rows that are not needs-you", () => {
+    expect(
+      agentActionHint(
+        row({ bucket: "waiting", agents: [], workspaceIds: [], localProjectRoot: null }),
+      ),
+    ).toBeNull();
+  });
+
+  test("the classifyRow bucket is needs-you for a conflicting PR without any workspace", () => {
+    const value = row({
+      agents: [],
+      workspaceIds: [],
+      localProjectRoot: null,
+      mergeable: "CONFLICTING",
+      mergeStateStatus: "DIRTY",
+    });
+    expect(classifyRow(value)).toEqual({ bucket: "needs-you", reason: "Merge conflict" });
+    expect(agentActionHint({ ...value, bucket: "needs-you" })).not.toBeNull();
   });
 });
 
